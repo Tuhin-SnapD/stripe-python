@@ -29,6 +29,9 @@ from typing import (
     cast,
     overload,
     AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Iterator,
 )
 from typing_extensions import (
     TYPE_CHECKING,
@@ -82,6 +85,31 @@ def new_http_client_async_fallback(*args: Any, **kwargs: Any) -> "HTTPClient":
     return _default_async_client(*args, **kwargs)
 
 
+def _closing_iter(
+    iterable: Iterable[bytes], close: Callable[[], None]
+) -> Iterator[bytes]:
+    """Iterate a streaming response and close it however the iteration ends.
+
+    The iterable owns the connection until it is closed or read to the end, so
+    a retry that discards the response unread has to close it or the connection
+    stays checked out of the pool.
+    """
+    try:
+        yield from iterable
+    finally:
+        close()
+
+
+async def _aclosing_iter(
+    iterable: AsyncIterable[bytes], aclose: Callable[[], Awaitable[None]]
+) -> AsyncIterator[bytes]:
+    try:
+        async for chunk in iterable:
+            yield chunk
+    finally:
+        await aclose()
+
+
 class HTTPClient(object):
     """
     Base HTTP client that custom clients can inherit from.
@@ -124,6 +152,25 @@ class HTTPClient(object):
 
         self._thread_local = threading.local()
         self._telemetry = _TelemetryRecorder()
+
+    def _close_discarded_stream(self, response: Any) -> None:
+        """Release a streaming response that is being discarded before a retry.
+
+        Streaming clients return a lazy iterable that owns the connection, so a
+        response whose body is never read has to be closed explicitly. Without
+        this, a retryable streaming error keeps its connection checked out and a
+        small pool runs out of connections before the retry is sent.
+        """
+        content = response[0] if isinstance(response, tuple) else response
+        close = getattr(content, "close", None)
+        if close is not None:
+            close()
+
+    async def _close_discarded_stream_async(self, response: Any) -> None:
+        content = response[0] if isinstance(response, tuple) else response
+        aclose = getattr(content, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
     def _should_retry(
         self,
@@ -283,6 +330,8 @@ class HTTPClient(object):
             ):
                 if connection_error:
                     _util.log_info(_retryable_error_message(connection_error))
+                if is_streaming and response is not None:
+                    self._close_discarded_stream(response)
                 num_retries += 1
                 sleep_time = self._sleep_time_seconds(num_retries)
                 _util.log_info(
@@ -446,6 +495,8 @@ class HTTPClient(object):
             ):
                 if connection_error:
                     _util.log_info(_retryable_error_message(connection_error))
+                if is_streaming and response is not None:
+                    await self._close_discarded_stream_async(response)
                 num_retries += 1
                 sleep_time = self._sleep_time_seconds(num_retries)
                 _util.log_info(
@@ -1402,7 +1453,7 @@ class HTTPXClient(HTTPClient):
             )
         except Exception as e:
             self._handle_request_error(e)
-        content = response.iter_bytes()
+        content = _closing_iter(response.iter_bytes(), response.close)
         status_code = response.status_code
         headers = response.headers
 
@@ -1421,7 +1472,7 @@ class HTTPXClient(HTTPClient):
             )
         except Exception as e:
             self._handle_request_error(e)
-        content = response.aiter_bytes()
+        content = _aclosing_iter(response.aiter_bytes(), response.aclose)
         status_code = response.status_code
         headers = response.headers
 
